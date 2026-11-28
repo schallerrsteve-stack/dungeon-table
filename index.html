@@ -2755,7 +2755,7 @@ function parseModule(md) {
   for (const a of areas) {
     a.text = a.lines.join('\n').trim(); delete a.lines;
     a.nums = (a.key.match(/[0-9]+/g) || []).map(Number);
-    const body = a.text.split('\n').slice(1).map(x => x.replace(/^\s*(?:[-*]|\d+\.)\s+/, '').replace(/[*_`|]/g, '').trim()).filter(Boolean);
+    const body = a.text.split('\n').slice(1).map(x => x.replace(/^\s*(?:[-*]|\d+\.)\s+/, '').replace(/^\*[^*]+\*\s*/, '').replace(/[*_`|]/g, '').trim()).filter(Boolean);
     const first = body[0] || '';
     a.summary = (first.match(/^.{0,160}?[.!?](\s|$)/) || [first.slice(0, 160)])[0].trim();
   }
