@@ -353,6 +353,7 @@ nav.mtabs{display:none}
       <button role="menuitem" data-act="dmmodel">AI models and cost…</button>
       <hr>
       <button role="menuitem" data-act="board">Story board…</button>
+      <button role="menuitem" data-act="modules">Modules…</button>
       <button role="menuitem" data-act="chapterinfo">Chapter recap…</button>
       <button role="menuitem" data-act="gallery">Gallery…</button>
       <button role="menuitem" data-act="looks">Looks…</button>
@@ -1453,6 +1454,7 @@ function buildContext(extra) {
     `## Story length (follow this closely)\n${STORY_LEN[st.storyLength || 'brief'].rule}`,
     st.board ? `## STORY BOARD (authoritative campaign memory: read it first; it wins over the summary and facts below)\n${st.board}` : '',
     (st.board && st.boardMisses && st.boardMisses.length) ? `## Story board edits that failed last turn (the "find" text was not on the board). Re-send them correctly, copying the find text exactly from the board:\n${st.boardMisses.map(m => '- ' + m).join('\n')}` : '',
+    (st.module && st.mode !== 'create') ? moduleAreaBlock(st) : '',
     `## Story so far\n${st.summary || '(Nothing yet.)'}`,
     `## Facts to remember\n${(st.facts || []).map(f => '- ' + f).join('\n') || '(none)'}`,
     `## DM-only secrets (never reveal unless discovered)\n${(st.secrets || []).map(f => '- ' + f).join('\n') || '(none)'}`,
@@ -1529,7 +1531,9 @@ async function dmTurn(action, extraInstr) {
   const createBlock = creating ? `${CREATE_RULES}${SHEET_SCHEMA}\n\nStarting level: ${ci.level || 1}. Adventure idea from the player: ${ci.idea || '(none: invent an adventure that suits the character)'}.\n\n` : '';
   const chapterBlock = creating ? '' : `${PACING_RULES}\n\n${planBlock(st)}\n\n`;
   const boardBlock = (!creating && st.board) ? `${BOARD_RULES}\n\n` : '';
-  const prompt = `${DM_RULES}\n\n${boardBlock}${createBlock}${chapterBlock}${buildContext()}\n\n## Recent play\n${recent || '(This is the start of the session.)'}\n\n## The player's new message\n${action}\n\n${extraInstr || ''}Reply as the DM now. Narration first, then the state block.`;
+  if (!creating && st.module) await ensureModule(st.module.id).catch(() => null);
+  const modBlock = (!creating && st.module) ? moduleCoreBlock(st) : '';
+  const prompt = `${DM_RULES}\n\n${boardBlock}${modBlock}\n\n<!--cache-->\n\n${createBlock}${chapterBlock}${buildContext()}\n\n## Recent play\n${recent || '(This is the start of the session.)'}\n\n## The player's new message\n${action}\n\n${extraInstr || ''}Reply as the DM now. Narration first, then the state block.`;
   try {
     const text = await askClaude(prompt, t => { S.stream = t; updateStream(); }, creating ? 'default' : (S.state.dmTier || 'complex'));
     const st = S.state; // the live state, in case it was refreshed while the DM was writing
@@ -1541,6 +1545,7 @@ async function dmTurn(action, extraInstr) {
     }
     changes.push(...applyChapterData(st, data.chapter));
     if (st.board) { const hadMiss = !!(st.boardMisses && st.boardMisses.length); if (hadMiss) st.boardMisses = []; changes.push(...applyBoard(st, data.board)); }
+    if (st.module) changes.push(...applyModuleData(st, data));
     if (data.creationDone && st.mode === 'create') {
       st.mode = 'play'; delete st.createInfo;
       if (!st.title || st.title === 'New campaign') st.title = (st.character.name || 'New hero') + "'s campaign";
@@ -2439,6 +2444,12 @@ function doAct(act) {
         S.state.msgCount = log.length; S.state.logChunk = Math.max(0, ...Object.keys(S.chunks).map(Number));
         S.state.summarizedThrough = Math.min(S.state.summarizedThrough ?? -1, log.length - 1);
         S.mapLevel = S.state.currentLevel || 'world';
+        // Pictures and uploaded images live in the old app's storage and don't come across: clear their links.
+        Object.values(S.maps).forEach(m => { if (m && m.assetId) { m.assetId = null; m.hideMarkers = false; } });
+        Object.values(S.chunks).forEach(arr => arr.forEach(m => { delete m.img; }));
+        S.state.gallery = []; S.state.itemImgs = {};
+        if (S.state.looks && Array.isArray(S.state.looks.people)) S.state.looks.people.forEach(p => { delete p.refAssetId; });
+        S.state.dmTier = 'complex';
         closeModal(); finishNewSlot();
       });
       break;
@@ -2447,6 +2458,7 @@ function doAct(act) {
     case 'voice': openVoiceSettings(); break;
     case 'length': openStoryLength(); break;
     case 'board': openBoard(); break;
+    case 'modules': openModules(); break;
     case 'dmmodel': openDmModel(); break;
     case 'signout': if (window.DT_signOut) window.DT_signOut(); break;
     case 'chapterinfo': openChapterRecap(); break;
@@ -2714,6 +2726,189 @@ function openBoard() {
     S.state.boardUpdated = Date.now(); S.state.boardMisses = [];
     saveState(); closeModal();
     setStatus(S.state.board ? 'Story board saved. The DM reads it every turn.' : 'Story board turned off');
+  });
+}
+
+/* ---------- Modules: converted published adventures ---------- */
+const MODULE_RULES = `MODULE (this campaign is running a converted published adventure; its guide is below):
+- The module guide is DM-only. Never quote it, never mention area numbers or keys to the player, and never reveal secrets before they are discovered.
+- Run its keyed areas, monsters (use the named 5e stat blocks), traps, DCs, rumours, wandering checks and tricks as written. Improvise only where it is silent, and stay consistent with it.
+- You always get the guide's core and a one-line index of every area. The FULL entry is given only for the area the player is in and the ones they were just in. If the player moves into an area whose full entry is not given, narrate up to its threshold (the door, the opening, a first glimpse) and stop there; its full entry arrives next turn.
+- In the state block add "area": the key of the area the player is in at the end of this reply, exactly as in the guide's headings (for example "12", "15 & 16" or "ENTRANCE"), or null when outside the module's map. Add "area_note": "short note" only to record a lasting change there (monster slain or fled, treasure taken, trap sprung or disarmed, door spiked).`;
+
+S.modCache = {};
+function parseModule(md) {
+  const lines = String(md).replace(/\r\n/g, '\n').split('\n');
+  const core = [], areas = [];
+  let cur = null, skip = false, title = '';
+  for (const l of lines) {
+    if (!title && /^# /.test(l)) title = l.replace(/^#\s+/, '').replace(/^MODULE GUIDE:\s*/i, '').trim();
+    if (/^### /.test(l)) {
+      const h = l.slice(4).trim();
+      const m = h.match(/^([0-9]+(?:\s*(?:&|and|,|-|–)\s*[0-9]+)*)\.?\s*(.*)$/i);
+      cur = { key: m ? m[1].replace(/\s+/g, ' ').trim() : h.replace(/[.:].*$/, '').trim(), title: m ? m[2].trim() : h, lines: [l] };
+      areas.push(cur); continue;
+    }
+    if (/^#{1,2} /.test(l)) { cur = null; skip = /^##\s+FOR THE APP/i.test(l); }
+    if (cur) cur.lines.push(l); else if (!skip) core.push(l);
+  }
+  for (const a of areas) {
+    a.text = a.lines.join('\n').trim(); delete a.lines;
+    a.nums = (a.key.match(/[0-9]+/g) || []).map(Number);
+    const body = a.text.split('\n').slice(1).map(x => x.replace(/^\s*(?:[-*]|\d+\.)\s+/, '').replace(/[*_`|]/g, '').trim()).filter(Boolean);
+    const first = body[0] || '';
+    a.summary = (first.match(/^.{0,160}?[.!?](\s|$)/) || [first.slice(0, 160)])[0].trim();
+  }
+  return { title: title || 'Module', core: core.join('\n').replace(/\n{3,}/g, '\n\n').trim(), areas };
+}
+async function ensureModule(id) {
+  if (S.modCache[id]) return S.modCache[id];
+  const snap = await S.db.doc('modules/' + id).get();
+  if (!snap.exists) return null;
+  const d = snap.data();
+  return (S.modCache[id] = Object.assign({ id, maps: d.maps || [], doc: d }, parseModule(d.md || '')));
+}
+function findArea(mod, key) {
+  if (!mod || key == null || key === '') return null;
+  const k = String(key).trim().toLowerCase().replace(/^area\s+/, '');
+  let a = mod.areas.find(x => x.key.toLowerCase() === k);
+  if (a) return a;
+  const n = parseInt(k, 10);
+  if (Number.isFinite(n)) a = mod.areas.find(x => x.nums.includes(n));
+  return a || mod.areas.find(x => x.title.toLowerCase().includes(k)) || null;
+}
+function moduleCoreBlock(st) {
+  const mod = S.modCache[st.module.id];
+  if (!mod) return '';
+  const index = mod.areas.map(a => `- ${a.key}${a.title ? '. ' + a.title.replace(/[*_]/g, '') : ''}: ${a.summary}`).join('\n');
+  return `${MODULE_RULES}\n\n## MODULE GUIDE (core, DM-only)\n${mod.core}\n\n## Module area index\n${index}`;
+}
+function moduleAreaBlock(st) {
+  const mod = S.modCache[st.module.id], m = st.module;
+  if (!mod) return '';
+  const keys = [m.area, ...(m.recent || [])].filter(Boolean);
+  const seen = new Set(), out = [];
+  for (const k of keys) {
+    const a = findArea(mod, k);
+    if (!a || seen.has(a.key)) continue;
+    seen.add(a.key);
+    const notes = ((m.notes || {})[a.key] || []).map(n => '- ' + n).join('\n');
+    out.push((out.length ? '(Area the player was just in)\n' : '') + a.text + (notes ? `\n**Changes since the start (from play):**\n${notes}` : ''));
+    if (out.length >= 3) break;
+  }
+  const other = Object.entries(m.notes || {}).filter(([k]) => !seen.has(k)).map(([k, v]) => `- ${k}: ${v.join('; ')}`).join('\n');
+  return `## Module: ${mod.title}. The player is in: ${m.area ? 'area ' + m.area : 'not inside the mapped areas'}\n${out.join('\n\n') || '(No area entry yet. Use the area index and the guide core.)'}${other ? `\n\n## Module changes recorded in other areas\n${other}` : ''}`;
+}
+function applyModuleData(st, data) {
+  const out = [], m = st.module, mod = S.modCache[m.id];
+  if (!data || typeof data !== 'object' || !mod) return out;
+  if ('area' in data) {
+    const a = data.area == null || data.area === '' ? null : findArea(mod, data.area);
+    const key = a ? a.key : null;
+    if (key !== (m.area || null)) {
+      if (m.area) m.recent = [m.area, ...(m.recent || []).filter(x => x !== m.area && x !== key)].slice(0, 2);
+      m.area = key;
+    }
+  }
+  if (typeof data.area_note === 'string' && data.area_note.trim() && m.area) {
+    m.notes = m.notes || {};
+    m.notes[m.area] = [...(m.notes[m.area] || []), data.area_note.trim().slice(0, 200)].slice(-8);
+    out.push({ t: 'Module notes updated', k: '' });
+  }
+  return out;
+}
+async function moduleIndex() {
+  const snap = await S.db.doc('modules/index').get();
+  return snap.exists ? Object.assign({ list: [] }, clone(snap.data())) : { list: [] };
+}
+async function openModules(msg) {
+  if (!S.db) { setStatus('Sign in to use modules'); return; }
+  const st = S.state, idx = await moduleIndex().catch(() => ({ list: [] }));
+  const act = st.module ? await ensureModule(st.module.id).catch(() => null) : null;
+  const rows = idx.list.map(e => {
+    const inUse = st.module && st.module.id === e.id;
+    return `<div style="border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px">
+      <div><b>${esc(e.title)}</b> <span class="hint">· ${esc(String(e.areas || 0))} areas · ${(e.maps || []).length} map${(e.maps || []).length === 1 ? '' : 's'}</span>${inUse ? ' <span class="chip loot">In use</span>' : ''}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${inUse ? `<button class="btn small" data-modstop="1">Stop using</button>` : `<button class="btn small primary" data-moduse="${esc(e.id)}">Use in this campaign</button>`}
+        ${(e.maps || []).map((mp, i) => `<button class="btn small" data-modmap="${esc(e.id)}|${i}">Show ${esc(mp.name)} as the dungeon map</button>`).join('')}
+        <button class="btn small ghost" data-moddel="${esc(e.id)}">Delete</button>
+      </div></div>`;
+  }).join('');
+  openModal(`<div class="dh"><h3 id="modalTitle">Modules</h3><button class="btn ghost small" data-act="close">Close</button></div>
+  <div class="db">
+    <p class="hint" style="margin:0">Converted adventures you own. The DM reads the module's overview and rules every turn, but only the area you're in, so it stays cheap. Modules are shared by all your campaigns.</p>
+    ${msg ? `<p class="hint" style="margin:0"><b>${esc(msg)}</b></p>` : ''}
+    ${act ? `<div style="display:flex;gap:8px;align-items:end;flex-wrap:wrap"><div><label for="modArea">Current area in ${esc(act.title)} <span class="help">The DM updates this as you explore. Fix it here if it's wrong.</span></label><input id="modArea" class="field" style="width:9em" value="${esc(st.module.area || '')}" placeholder="e.g. 12"></div><button class="btn small" id="modAreaSave">Set area</button></div>` : ''}
+    ${rows || '<p class="hint" style="margin:0">No modules yet.</p>'}
+    <h4 class="sec">Import a module</h4>
+    <div><label for="modMd">Module guide <span class="help">The .md file Claude made for you.</span></label><input type="file" id="modMd" accept=".md,.markdown,.txt,text/markdown,text/plain"></div>
+    <div><label for="modImgs">Map images <span class="help">(optional) The .png maps that came with it. You can pick several.</span></label><input type="file" id="modImgs" accept="image/*" multiple></div>
+    <div id="modMsg" class="hint"></div>
+  </div>
+  <div class="df"><button class="btn primary" id="modGo">Import</button></div>`);
+  const dlg = $('#dialog') || document;
+  dlg.querySelectorAll('[data-moduse]').forEach(b => b.addEventListener('click', async () => {
+    adoptSample();
+    const mod = await ensureModule(b.dataset.moduse).catch(() => null);
+    if (!mod) { openModules('That module could not be loaded.'); return; }
+    S.state.module = { id: mod.id, title: mod.title, area: null, recent: [], notes: (S.state.module && S.state.module.id === mod.id && S.state.module.notes) || {} };
+    saveState(); openModules(`${mod.title} is now part of this campaign. Tell the DM when you set out for it.`);
+  }));
+  dlg.querySelectorAll('[data-modstop]').forEach(b => b.addEventListener('click', () => { adoptSample(); delete S.state.module; saveState(); openModules('Module set aside. Its notes are cleared from this campaign.'); }));
+  dlg.querySelectorAll('[data-moddel]').forEach(b => b.addEventListener('click', async () => {
+    const id = b.dataset.moddel;
+    if (!confirm('Delete this module from Dungeon Table? Your campaigns keep their story, but the DM loses the guide.')) return;
+    try {
+      await S.db.doc('modules/' + id).delete();
+      const ix = await moduleIndex(); ix.list = ix.list.filter(e => e.id !== id); await S.db.doc('modules/index').set(ix);
+      delete S.modCache[id];
+      if (S.state.module && S.state.module.id === id) { adoptSample(); delete S.state.module; saveState(); }
+      openModules('Module deleted.');
+    } catch (e) { openModules('Could not delete it.'); }
+  }));
+  dlg.querySelectorAll('[data-modmap]').forEach(b => b.addEventListener('click', async () => {
+    const [id, i] = b.dataset.modmap.split('|');
+    const mod = await ensureModule(id).catch(() => null);
+    const mp = mod && mod.maps[+i]; if (!mp) return;
+    adoptSample();
+    const lvl = 'local';
+    if (!S.maps[lvl]) S.maps[lvl] = { level: lvl, name: mp.name, style: 'indoor', locations: [], links: [], areas: [], current: null, notes: '', pins: [] };
+    S.maps[lvl].assetId = mp.assetId; S.maps[lvl].hideMarkers = true; S.maps[lvl].name = mp.name;
+    saveMap(lvl); S.mapLevel = lvl; closeModal(); setView('map'); renderMap(); setStatus('Map: ' + mp.name);
+  }));
+  const areaBtn = $('#modAreaSave');
+  if (areaBtn) areaBtn.addEventListener('click', () => {
+    const mod = S.modCache[S.state.module.id], v = $('#modArea').value.trim();
+    const a = v ? findArea(mod, v) : null;
+    if (v && !a) { $('#modArea').focus(); return; }
+    adoptSample(); applyModuleData(S.state, { area: a ? a.key : null }); saveState();
+    openModules(a ? `Current area set to ${a.key}.` : 'Current area cleared.');
+  });
+  $('#modGo').addEventListener('click', async () => {
+    const f = $('#modMd').files[0], imgs = [...$('#modImgs').files];
+    const say = t => { $('#modMsg').textContent = t; };
+    if (!f) { say('Choose the module guide (.md) first.'); return; }
+    try {
+      say('Reading the guide…');
+      const md = await f.text();
+      const parsed = parseModule(md);
+      if (parsed.areas.length < 2) { say('That file has no "### " area headings, so it does not look like a module guide.'); return; }
+      const id = (parsed.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'module') + '-' + Date.now().toString(36);
+      const maps = [];
+      for (let i = 0; i < imgs.length; i++) {
+        say(`Uploading map ${i + 1} of ${imgs.length}…`);
+        const r = await S.assets.upload(imgs[i]);
+        maps.push({ name: imgs[i].name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '), assetId: r.id });
+      }
+      say('Saving…');
+      await S.db.doc('modules/' + id).set({ id, title: parsed.title, md, maps, importedAt: Date.now() });
+      const ix = await moduleIndex();
+      ix.list = [{ id, title: parsed.title, areas: parsed.areas.length, maps, importedAt: Date.now() }, ...ix.list.filter(e => e.id !== id)];
+      await S.db.doc('modules/index').set(ix);
+      S.modCache[id] = Object.assign({ id, maps }, parsed);
+      openModules(`Imported ${parsed.title}: ${parsed.areas.length} areas${maps.length ? ', ' + maps.length + (maps.length === 1 ? ' map' : ' maps') : ''}.`);
+    } catch (e) { say('Import failed: ' + ((e && e.message) || 'unknown error')); }
   });
 }
 

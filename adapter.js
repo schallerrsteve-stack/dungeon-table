@@ -129,11 +129,13 @@
       content.push({ type: 'image', source: { type: 'base64', media_type: im.type && /^image\//.test(im.type) ? im.type : 'image/png', data: await blobToB64(im) } });
     }
     // Cache the long, unchanging rules at the top of DM prompts, so repeat turns cost less.
-    const cut = String(prompt).indexOf('\n\n## Campaign\n');
+    const MARK = '\n\n<!--cache-->\n\n';
+    let ptxt = String(prompt), cut = ptxt.indexOf(MARK), skip = MARK.length;
+    if (cut < 0) { cut = ptxt.indexOf('\n\n## Campaign\n'); skip = 0; }
     if (cut > 3000) {
-      content.push({ type: 'text', text: prompt.slice(0, cut), cache_control: { type: 'ephemeral' } });
-      content.push({ type: 'text', text: prompt.slice(cut) });
-    } else content.push({ type: 'text', text: String(prompt) });
+      content.push({ type: 'text', text: ptxt.slice(0, cut), cache_control: { type: 'ephemeral' } });
+      content.push({ type: 'text', text: ptxt.slice(cut + skip) });
+    } else content.push({ type: 'text', text: ptxt.replace(MARK, '\n\n') });
 
     const { data: { session } } = await sb.auth.getSession();
     if (!session) throw { code: 'not_granted', message: 'Please sign in again.' };
