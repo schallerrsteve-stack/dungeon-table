@@ -947,7 +947,7 @@ function renderChat() {
         h += `<div class="rollreq"><span>The DM asks for a roll: <b>${esc(m.roll.label || 'Roll')}</b> <span class="dice">${esc(m.roll.dice)}${m.roll.mode && m.roll.mode !== 'normal' ? ' with ' + esc(m.roll.mode) : ''}</span></span><button class="btn primary small" data-rollreq="1">Roll it</button><span class="hint">or type your own result below</span></div>`;
       }
       if (live && m.o && m.o.length) {
-        h += `<div class="options" role="group" aria-label="Options">${m.o.map((o, i) => `<button class="opt" data-opt="${i}"><span class="n">${i + 1}</span><span>${esc(o)}</span></button>`).join('')}</div>`;
+        h += `<div class="options" role="group" aria-label="Options">${m.o.map((o, i) => `<button class="opt" data-opt="${i}"><span class="n">${i + 1}</span><span>${esc(o)}</span></button>`).join('')}<button class="opt" data-skip="1" title="Skip the in-between and jump to the next important moment"><span class="n">⏩</span><span>Skip ahead to the next important moment</span></button></div>`;
       }
       h += `</div>`;
     }
@@ -1501,6 +1501,7 @@ function errorText(e) {
   if (c === 'rate_limited') return 'Too many requests right now. Wait a minute, then try again.';
   if (c === 'unavailable_here') return e.message;
   if (e && e.name === 'AbortError') return 'Stopped.';
+  if (e && /networkerror|network error|failed to fetch|load failed|error reading a body/i.test(String(e.message || e))) return 'The connection to Claude dropped part-way. This can happen on long jobs like planning a chapter. Try again. If it keeps happening, set the Storyteller to Sonnet 5.5 in Menu → AI models and cost.';
   return 'The DM could not answer' + (e && e.message ? ': ' + e.message : '.') + ' Try again.';
 }
 
@@ -2273,6 +2274,8 @@ $('#log').addEventListener('click', async e => {
   const pic = e.target.closest('[data-pic]');
   if (pic) { openPicture(pic.dataset.pic, { kind: 'msg', i: +pic.dataset.pmsg }); return; }
   if (e.target.id === 'jump') { const l = $('#log'); l.scrollTop = l.scrollHeight; updateJump(); return; }
+  const sk = e.target.closest('[data-skip]');
+  if (sk) { sk.disabled = true; playerAct('(Skip ahead: sum up the in-between in a sentence or two, then jump straight to the next important moment in the current chapter.)'); return; }
   const o = e.target.closest('[data-opt]');
   if (o) {
     const last = [...allMsgs()].reverse().find(m => m.r === 'dm');
@@ -2542,13 +2545,18 @@ const PACING_RULES = `PACING (this matters most):
 - Every reply must do at least one of these: reveal a clue, raise the stakes, move toward the CURRENT beat, or resolve a choice. No filler scenes and no repeated beats.
 - When a scene has done its job, end it and move on. Skip travel and small talk unless something happens there.
 - The player may wander: shopping, the tavern and side threads are welcome. Keep those to one or two replies and weave a lead toward the current beat into them.
-- If the "turns since the story last moved forward" count reaches 3, fire the next step of the villain clock on-screen: the villain acts and the world reacts.
+- If the "turns since the story last moved forward" count reaches 2, fire the next step of the villain clock on-screen: the villain acts and the world reacts.
 - When the current beat's goal is met, move to the next beat. At the climax, resolve the chapter and set "complete": true.
 - Among the options, at least one should push the main lead forward.
+- Resolve routine actions (walking somewhere, buying gear, searching an empty room, small talk with a minor NPC) in a sentence or two and move on. Don't ask the player to confirm obvious steps, and don't end a reply on a question about trivia.
+- Jump time freely: cut from the decision to the next interesting moment ("By dusk you are at the crag…"). Never pad a reply with a recap of what the player already knows.
+- Every scene should contain a complication, a discovery or a decision. If a scene has none, cut it.
 - In the state block, include "chapter": {"beat": index of the current beat after this reply, "clock": number of clock steps fired so far, "progress": true if this reply moved the story forward, "leads": ["2 to 5 short, spoiler-free leads the player knows about right now"], "complete": false}.`;
 
 async function planChapter(wish) {
   const st = S.state;
+  if (st.module) await ensureModule(st.module.id).catch(() => null);
+  const mod = st.module && S.modCache[st.module.id];
   const n = (st.plan && st.plan.n ? st.plan.n : (st.chapterNo || 0)) + 1;
   const prompt = `You are the Dungeon Master of a solo D&D 5e campaign, planning Chapter ${n} in private before play continues. Write a tight, well-paced chapter in the spirit of a good published adventure: a clear mystery or goal, a villain with an agenda who acts on their own, and a strong climax.
 
@@ -2558,7 +2566,7 @@ Requirements:
 - A villain clock: 4 or 5 escalating moves the villain makes if the player stalls or time passes.
 - A climax and 2 or 3 possible endings that depend on the player's choices.
 - Suit the character's level and strengths and what this player enjoys.
-${wish ? '- The player asked for this chapter: ' + wish + '\n' : ''}- If play has already moved into new events since the last chapter ended (see the summary and recent play), this chapter is ALREADY UNDERWAY. Do not restart it. Build the plan around what has happened, keep every established NPC, clue, promise and object, treat the events so far as the early beats, and set "startBeat" to the index of the beat the player is in right now.
+${wish ? '- The player asked for this chapter: ' + wish + '\n' : ''}${mod ? `- This chapter RUNS THE PUBLISHED MODULE "${mod.title}" given below. Build the beats on the module's own structure (its hook, its keyed areas or adventures, its villain and climax), using its hooks into this campaign. Name module area keys in "where" (for example "Quasqueton areas 1-9"). Don't invent a different plot; the module is the plot.\n` : ''}- If play has already moved into new events since the last chapter ended (see the summary and recent play), this chapter is ALREADY UNDERWAY. Do not restart it. Build the plan around what has happened, keep every established NPC, clue, promise and object, treat the events so far as the early beats, and set "startBeat" to the index of the beat the player is in right now.
 
 Reply with ONLY one JSON object:
 {"title": "chapter title", "premise": "2-3 sentences", "villain": {"name": "", "goal": "", "method": ""},
@@ -2568,12 +2576,15 @@ Reply with ONLY one JSON object:
  "secrets": ["at most 10 major hidden truths the DM must keep, consolidated"],
  "leads": ["1 to 3 short, spoiler-free leads the player already knows about at the start"]}
 
-${buildContext()}
+${mod ? moduleCoreBlock(st) + '\n\n' : ''}${buildContext()}
 
 ## Recent play
-${allMsgs().slice(-40).map(fmtMsg).join('\n\n')}`;
-  const res = await S.sample(prompt, { cache: false, modelTier: 'complex' });
-  const obj = safeJSON((res.text || '').replace(/```[a-z]*/gi, ''));
+${allMsgs().slice(-20).map(fmtMsg).join('\n\n')}`;
+  let obj = null;
+  for (let attempt = 0; attempt < 2 && !(obj && Array.isArray(obj.beats) && obj.beats.length); attempt++) {
+    const res = await S.sample(attempt ? prompt + '\n\nIMPORTANT: reply with the JSON object only, no other text.' : prompt, { cache: false, modelTier: 'complex', maxTokens: 8000 });
+    obj = safeJSON((res.text || '').replace(/```[a-z]*/gi, ''));
+  }
   if (!obj || !Array.isArray(obj.beats) || !obj.beats.length) throw { message: 'the chapter plan came back empty' };
   const live = S.state;
   live.plan = { n, title: String(obj.title || 'Chapter ' + n), premise: String(obj.premise || ''), villain: obj.villain || null,
@@ -2626,12 +2637,28 @@ function openNewChapter() {
   openModal(`<div class="dh"><h3 id="modalTitle">Start a new chapter</h3><button class="btn ghost small" data-act="close">Close</button></div>
   <div class="db">
     ${p && !p.complete ? `<p class="hint" style="margin:0">Chapter ${esc(p.n)} (${esc(p.title)}) is still in progress. A new plan replaces it, so the DM will steer toward new beats from here.</p>` : ''}
+    <div id="chModWrap"></div>
     <div><label for="chWish">What should this chapter be about? <span class="help">(optional) A thread to follow, a mood, a place. Leave empty and the DM picks from your open threads.</span></label><textarea id="chWish" style="min-height:90px" placeholder="Open Rook's packet and go after the Lord Chancellor…"></textarea></div>
     <div id="chMsg" class="hint"></div>
   </div>
   <div class="df"><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="chGo">Plan the chapter</button></div>`);
+  moduleIndex().then(ix => {
+    if (!ix.list.length || !$('#chModWrap')) return;
+    const cur = S.state.module ? S.state.module.id : '';
+    $('#chModWrap').innerHTML = `<label for="chMod">Base it on a module <span class="help">(optional) Run one of your imported adventures as this chapter.</span></label><select id="chMod" class="field" style="width:auto"><option value="">No module: the DM writes its own</option>${ix.list.map(e => `<option value="${esc(e.id)}" ${e.id === cur ? 'selected' : ''}>${esc(e.title)}</option>`).join('')}</select>`;
+  }).catch(() => {});
   $('#chGo').addEventListener('click', async () => {
     if (!S.sample) { $('#chMsg').textContent = 'Claude is not available in this view.'; return; }
+    const modSel = $('#chMod') ? $('#chMod').value : null;
+    if (modSel !== null) {
+      adoptSample();
+      if (modSel && !(S.state.module && S.state.module.id === modSel)) {
+        const m = await ensureModule(modSel).catch(() => null);
+        if (!m) { $('#chMsg').textContent = 'That module could not be loaded.'; return; }
+        S.state.module = { id: m.id, title: m.title, area: null, recent: [], notes: {} };
+      } else if (!modSel && S.state.module) delete S.state.module;
+      saveState();
+    }
     if (S.busy) { $('#chMsg').textContent = 'Wait for the DM to finish first.'; return; }
     const wish = $('#chWish').value.trim();
     closeModal(); setView('chat'); adoptSample();
@@ -2853,7 +2880,7 @@ async function openModules(msg) {
     const mod = await ensureModule(b.dataset.moduse).catch(() => null);
     if (!mod) { openModules('That module could not be loaded.'); return; }
     S.state.module = { id: mod.id, title: mod.title, area: null, recent: [], notes: (S.state.module && S.state.module.id === mod.id && S.state.module.notes) || {} };
-    saveState(); openModules(`${mod.title} is now part of this campaign. Tell the DM when you set out for it.`);
+    saveState(); openModules(`${mod.title} is now part of this campaign. To start it as a chapter, open Chapter recap → Start a new chapter.`);
   }));
   dlg.querySelectorAll('[data-modstop]').forEach(b => b.addEventListener('click', () => { adoptSample(); delete S.state.module; saveState(); openModules('Module set aside. Its notes are cleared from this campaign.'); }));
   dlg.querySelectorAll('[data-moddel]').forEach(b => b.addEventListener('click', async () => {
